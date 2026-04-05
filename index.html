@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rosa Animata</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#000; overflow:hidden; user-select:none; }
+  canvas { display:block; cursor:none; }
+  #tip {
+    position:fixed; bottom:22px; left:50%; transform:translateX(-50%);
+    color:rgba(220,90,110,0.65); font:13px/1.7 Georgia,serif;
+    text-align:center; pointer-events:none; white-space:nowrap;
+    text-shadow:0 0 10px rgba(200,50,80,0.55);
+    animation:fadeHint 1s 7s forwards;
+  }
+  @keyframes fadeHint { to { opacity:0; pointer-events:none; } }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="tip">
+  Avvicina il mouse alla rosa &nbsp;·&nbsp; Click per gocce d'acqua &nbsp;·&nbsp; Tieni premuto per lo sbocciamento completo
+</div>
+<script>
+'use strict';
+
+// ═══════════════ SETUP ═══════════════════════════════════════════════════════
+const C = document.getElementById('c');
+const G = C.getContext('2d');
+
+let W, H, OX, OY, S;
+
+function resize() {
+  W  = C.width  = window.innerWidth;
+  H  = C.height = window.innerHeight;
+  OX = W * 0.50;
+  OY = H * 0.485;
+  S  = Math.min(W, H) * 0.215;
+}
+resize();
+window.addEventListener('resize', () => { resize(); initFog(); initPollen(); });
+
+// ═══════════════ STATE ═══════════════════════════════════════════════════════
+let mx = -9999, my = -9999;
+let open   = 0.0;   // 0 = closed bud, 1 = full bloom
+let openT  = 0.0;   // target openness
+let breathP = 0.0;  // breathing phase (radians)
+let T      = 0.0;   // elapsed time (s)
+let longT  = 0;     // mousedown timestamp (0 = not pressed)
+let lightX = 0, lightY = 0;  // normalized light dir (from mouse)
+
+let fog     = [];
+let pollen  = [];
+let fell    = [];   // falling petals
+let splash  = [];   // click-splash drops
+
+// ═══════════════ PETAL RING CONFIG ═══════════════════════════════════════════
+// n:count, off:angle offset(°), lf:length factor, wf:width factor,
+// od:open delay (ring only begins opening when open > od),
+// sf:spread factor (how far base moves from center when fully open)
+const RINGS = [
+  { n:5, off:  0, lf:0.870, wf:0.308, od:0.00, sf:0.285 },
+  { n:5, off: 36, lf:0.720, wf:0.265, od:0.08, sf:0.215 },
+  { n:5, off: 18, lf:0.570, wf:0.218, od:0.16, sf:0.152 },
+  { n:5, off:  0, lf:0.420, wf:0.160, od:0.24, sf:0.095 },
+  { n:5, off: 36, lf:0.278, wf:0.098, od:0.32, sf:0.038 },
+];
+
+// Color stops per ring: [darkBase, darkRed, midRed, brightPink, lightTip]
+const RCOLS = [
+  ['#2e0004','#780012','#c80024','#e83048','#ff7082'],
+  ['#280008','#700018','#bc002a','#dc2844','#f05878'],
+  ['#220010','#660020','#b00032','#cc2040','#e84868'],
+  ['#1c0015','#5c002a','#a0003a','#be2038','#d84060'],
+  ['#180018','#500032','#940042','#b01835','#cc3058'],
+];
+
+// Build petal objects
+const PETALS = [];
+RINGS.forEach((ring, ri) => {
+  for (let i = 0; i < ring.n; i++) {
+    const ang = (i * 360 / ring.n + ring.off) * Math.PI / 180;
+    PETALS.push({
+      ri,
+      ang,                                      // canvas angle (0=right, PI/2=down)
+      swPh: Math.random() * Math.PI * 2,        // sway phase
+      swFr: 0.50 + Math.random() * 0.95,        // sway frequency
+      swAm: 0.030 + Math.random() * 0.040,      // sway amplitude (rad)
+    });
+  }
+});
+
+// ═══════════════ STATIC WATER DROPS ══════════════════════════════════════════
+const DROPS = Array.from({ length: 13 }, () => {
+  const a = Math.random() * Math.PI * 2;
+  const r = 0.22 + Math.random() * 0.70;
+  return {
+    ox:   Math.cos(a) * r,             // offset from rose center, in S units
+    oy:   Math.sin(a) * r,
+    sz:   0.018 + Math.random() * 0.030, // size in S units
+    sp:   Math.random() * Math.PI * 2,
+    ss:   0.09 + Math.random() * 0.24,
+    tilt: (Math.random() - 0.5) * 0.65,
+  };
+});
+
+// ═══════════════ PARTICLES ═══════════════════════════════════════════════════
+
+function initFog() {
+  fog = Array.from({ length: 58 }, () => ({
+    x:  Math.random() * W,
+    y:  Math.random() * H,
+    r:  38 + Math.random() * 100,
+    a:  0.009 + Math.random() * 0.032,
+    vx: (Math.random() - 0.5) * 0.13,
+    vy: -0.032 - Math.random() * 0.10,
+  }));
+}
+initFog();
+
+function newPollen() {
+  const a = Math.random() * Math.PI * 2;
+  const r = S * (0.42 + Math.random() * 1.95);
+  return {
+    x: OX + Math.cos(a) * r,
+    y: OY + Math.sin(a) * r,
+    r: 0.80 + Math.random() * 2.40,
+    a: 0.28 + Math.random() * 0.58,
+    vx: (Math.random() - 0.5) * 0.40,
+    vy: -0.050 - Math.random() * 0.14,
+    ph: Math.random() * Math.PI * 2,
+    fr: 0.20 + Math.random() * 0.60,
+    life:    Math.random() * 380,
+    maxLife: 250 + Math.random() * 360,
+  };
+}
+function initPollen() { pollen = Array.from({ length: 46 }, newPollen); }
+initPollen();
+
+function spawnFallingPetal() {
+  const a = Math.random() * Math.PI * 2;
+  const r = S * (0.38 + Math.random() * 0.58);
+  fell.push({
+    x:   OX + Math.cos(a) * r,
+    y:   OY + Math.sin(a) * r,
+    rot: Math.random() * Math.PI * 2,
+    vx:  (Math.random() - 0.5) * 0.90,
+    vy:  0.20 + Math.random() * 0.62,
+    vr:  (Math.random() - 0.5) * 0.042,
+    sf:  0.25 + Math.random() * 0.55,
+    ph:  Math.random() * Math.PI * 2,
+    sc:  0.025 + Math.random() * 0.042,
+    al:  0.70 + Math.random() * 0.25,
+  });
+}
+
+// ═══════════════ DRAWING HELPERS ═════════════════════════════════════════════
+
+// Petal outline in local coords: base at (0,0), tip at (0, -len). sym/clean shape.
+function petalShape(len, wid) {
+  G.beginPath();
+  G.moveTo(0, 0);
+  // left arc: base → tip
+  G.bezierCurveTo(
+     wid,        -len * 0.265,
+     wid * 0.48, -len * 0.788,
+     0,          -len
+  );
+  // right arc: tip → base
+  G.bezierCurveTo(
+    -wid * 0.48, -len * 0.788,
+    -wid,        -len * 0.265,
+     0, 0
+  );
+  G.closePath();
+}
+
+// ─── Background + fog ────────────────────────────────────────────────────────
+function drawBackground() {
+  G.fillStyle = '#000';
+  G.fillRect(0, 0, W, H);
+
+  fog.forEach(f => {
+    f.x += f.vx; f.y += f.vy;
+    if (f.y + f.r < 0 || f.x < -f.r || f.x > W + f.r) {
+      f.x = Math.random() * W; f.y = H + f.r;
+      f.vy = -0.032 - Math.random() * 0.10;
+    }
+    const g = G.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.r);
+    g.addColorStop(0, `rgba(52,14,22,${f.a})`);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    G.fillStyle = g;
+    G.beginPath(); G.arc(f.x, f.y, f.r, 0, Math.PI * 2); G.fill();
+  });
+
+  // Ambient rose glow
+  const ag = G.createRadialGradient(OX, OY, 0, OX, OY, S * 2.1);
+  ag.addColorStop(0,    'rgba(125,0,22,0.20)');
+  ag.addColorStop(0.42, 'rgba(68,0,14,0.10)');
+  ag.addColorStop(1,    'rgba(0,0,0,0)');
+  G.fillStyle = ag;
+  G.beginPath(); G.arc(OX, OY, S * 2.1, 0, Math.PI * 2); G.fill();
+}
+
+// ─── Stem ─────────────────────────────────────────────────────────────────────
+function drawStem() {
+  const sx = OX, sy = OY + S * 0.14;
+  const bx = OX + S * 0.12, by = OY + S * 4.0;
+  const c1x = bx + S * 0.19, c1y = by - S * 1.20;
+  const c2x = sx - S * 0.09, c2y = sy + S * 1.30;
+
+  G.save();
+  G.lineCap = 'round'; G.lineJoin = 'round';
+
+  [[14,'#020702',1.0],[9,'#0c220c',1.0],[5.5,'#1a5818',0.95],
+   [3.0,'#287828',0.80],[1.5,'#3a9838',0.42]].forEach(([lw,c,a]) => {
+    G.beginPath(); G.moveTo(bx, by); G.bezierCurveTo(c1x,c1y,c2x,c2y,sx,sy);
+    G.strokeStyle = c; G.lineWidth = lw; G.globalAlpha = a; G.stroke();
+  });
+
+  // Thorns
+  [[0.24,-1],[0.50,1],[0.73,-1]].forEach(([t, side]) => {
+    const u = 1-t;
+    const px = u*u*u*bx + 3*u*u*t*c1x + 3*u*t*t*c2x + t*t*t*sx;
+    const py = u*u*u*by + 3*u*u*t*c1y + 3*u*t*t*c2y + t*t*t*sy;
+    const ta = side * 66 * Math.PI / 180;
+    G.beginPath(); G.moveTo(px, py);
+    G.lineTo(px + Math.cos(ta)*S*0.060, py + Math.sin(ta)*S*0.060);
+    G.strokeStyle='#1a6a1a'; G.lineWidth=2.8; G.globalAlpha=0.72; G.stroke();
+  });
+
+  G.restore();
+}
+
+// ─── Leaf ─────────────────────────────────────────────────────────────────────
+function drawLeaf(lx, ly, angDeg, lenFac, widFac) {
+  const a  = angDeg * Math.PI / 180;
+  const na = a + Math.PI / 2;
+  const ca = Math.cos(a), sa = Math.sin(a);
+  const cn = Math.cos(na), sn = Math.sin(na);
+  const L = lenFac * S, Wl = widFac * S;
+
+  G.save();
+
+  [[1.00,1.00,'#091509',1.00],[0.87,0.91,'#164018',0.92],
+   [0.70,0.78,'#228520',0.78],[0.40,0.54,'#2a9028',0.50]].forEach(([ls,ws,col,al]) => {
+    const Ls = L*ls, Ws = Wl*ws, tx = lx+Ls*ca, ty = ly+Ls*sa;
+    G.beginPath(); G.moveTo(lx, ly);
+    G.bezierCurveTo(lx+Ls*0.32*ca+Ws*cn, ly+Ls*0.32*sa+Ws*sn,
+                    tx-Ls*0.22*ca+Ws*0.47*cn, ty-Ls*0.22*sa+Ws*0.47*sn, tx, ty);
+    G.bezierCurveTo(tx-Ls*0.22*ca-Ws*0.47*cn, ty-Ls*0.22*sa-Ws*0.47*sn,
+                    lx+Ls*0.32*ca-Ws*cn, ly+Ls*0.32*sa-Ws*sn, lx, ly);
+    G.closePath(); G.fillStyle=col; G.globalAlpha=al; G.fill();
+  });
+
+  // Edge
+  const tx=lx+L*ca, ty=ly+L*sa;
+  G.beginPath(); G.moveTo(lx,ly);
+  G.bezierCurveTo(lx+L*0.32*ca+Wl*cn,ly+L*0.32*sa+Wl*sn,tx-L*0.22*ca+Wl*0.47*cn,ty-L*0.22*sa+Wl*0.47*sn,tx,ty);
+  G.bezierCurveTo(tx-L*0.22*ca-Wl*0.47*cn,ty-L*0.22*sa-Wl*0.47*sn,lx+L*0.32*ca-Wl*cn,ly+L*0.32*sa-Wl*sn,lx,ly);
+  G.closePath(); G.strokeStyle='#0a280a'; G.lineWidth=0.9; G.globalAlpha=0.50; G.stroke();
+
+  // Main vein
+  G.beginPath(); G.moveTo(lx,ly); G.lineTo(lx+L*0.90*ca, ly+L*0.90*sa);
+  G.strokeStyle='#38aa38'; G.lineWidth=0.8; G.globalAlpha=0.42; G.lineCap='round'; G.stroke();
+
+  // Side veins
+  for (let i=0; i<4; i++) {
+    const f = 0.28+i*0.18, vx2=lx+L*f*ca, vy2=ly+L*f*sa;
+    for (const sg of [-1,1]) {
+      const va = a + sg*52*Math.PI/180, vl = Wl*0.72;
+      G.beginPath(); G.moveTo(vx2,vy2); G.lineTo(vx2+Math.cos(va)*vl, vy2+Math.sin(va)*vl);
+      G.strokeStyle='#38aa38'; G.lineWidth=0.45; G.globalAlpha=0.20; G.stroke();
+    }
+  }
+
+  G.restore();
+}
+
+// ─── Petal (with gradient, veins, specular, sway via rotation) ───────────────
+function drawPetal(cx, cy, baseAngle, sway, len, wid, ri) {
+  G.save();
+  G.translate(cx, cy);
+  G.rotate(baseAngle + sway);   // sway = whole petal tilts gently
+
+  const cols = RCOLS[ri];
+
+  // ── Linear gradient: dark base → light tip ──
+  const gl = G.createLinearGradient(0, 0, 0, -len);
+  gl.addColorStop(0.00, cols[0]);
+  gl.addColorStop(0.27, cols[1]);
+  gl.addColorStop(0.57, cols[2]);
+  gl.addColorStop(0.82, cols[3]);
+  gl.addColorStop(1.00, cols[4]);
+  petalShape(len, wid);
+  G.fillStyle = gl; G.fill();
+
+  // ── Base shadow (petal darker at attachment = depth between layers) ──
+  const bs = G.createLinearGradient(0, 0, 0, -len*0.40);
+  bs.addColorStop(0, 'rgba(0,0,0,0.40)');
+  bs.addColorStop(1, 'rgba(0,0,0,0)');
+  petalShape(len, wid);
+  G.fillStyle = bs; G.fill();
+
+  // ── Velvety sheen — radial highlight offset by mouse-light ──
+  const hx = lightX * wid * 0.40;
+  const hy = lightY * len * 0.38 - len * 0.44;
+  const gv = G.createRadialGradient(hx, hy, 0, hx, hy, len * 0.75);
+  gv.addColorStop(0,    'rgba(255,180,155,0.16)');
+  gv.addColorStop(0.45, 'rgba(200,45,55,0.05)');
+  gv.addColorStop(1,    'rgba(0,0,0,0)');
+  petalShape(len, wid);
+  G.fillStyle = gv; G.fill();
+
+  // ── Edge darkening ──
+  petalShape(len, wid);
+  G.strokeStyle = 'rgba(10,0,0,0.72)'; G.lineWidth = 2.2; G.stroke();
+
+  // ── Specular highlight (follows light source) ──
+  const sx = hx + wid*0.07, sy = hy - len*0.05;
+  const gs = G.createRadialGradient(sx, sy, 0, sx, sy, len*0.32);
+  gs.addColorStop(0,    'rgba(255,238,225,0.19)');
+  gs.addColorStop(0.45, 'rgba(255,185,175,0.07)');
+  gs.addColorStop(1,    'rgba(0,0,0,0)');
+  petalShape(len, wid);
+  G.fillStyle = gs; G.fill();
+
+  // ── Veins ──
+  G.globalAlpha = 0.22; G.lineCap = 'round';
+  G.beginPath(); G.moveTo(0,-len*0.02); G.lineTo(0,-len*0.88);
+  G.strokeStyle='#cc0030'; G.lineWidth=0.65; G.stroke();
+  [[0.28,42,0.10],[0.48,48,0.11],[0.66,54,0.09],[0.82,60,0.07]].forEach(([f,a,vl]) => {
+    const vy2 = -len*f, va = a*Math.PI/180;
+    for (const sg of [-1,1]) {
+      G.beginPath(); G.moveTo(0,vy2);
+      G.lineTo(sg*Math.cos(va)*wid*vl, vy2 + Math.sin(va)*wid*vl);
+      G.strokeStyle='#bb0028'; G.lineWidth=0.32; G.stroke();
+    }
+  });
+
+  G.restore();
+}
+
+// ─── Water drop ──────────────────────────────────────────────────────────────
+function drawDrop(x, y, rx, ry, tilt) {
+  G.save();
+  G.translate(x, y);
+  if (tilt) G.rotate(tilt);
+
+  G.beginPath(); G.ellipse(rx*0.14,ry*0.20,rx*0.86,ry*0.65,0,0,Math.PI*2);
+  G.fillStyle='rgba(0,14,32,0.17)'; G.fill();
+
+  G.beginPath(); G.ellipse(0,0,rx,ry,0,0,Math.PI*2);
+  G.fillStyle='rgba(130,205,255,0.19)'; G.fill();
+
+  G.beginPath(); G.ellipse(0,0,rx,ry,0,0,Math.PI*2);
+  G.strokeStyle='rgba(180,235,255,0.52)'; G.lineWidth=0.8; G.stroke();
+
+  G.beginPath(); G.ellipse(-rx*0.27,-ry*0.28,rx*0.42,ry*0.30,-0.4,0,Math.PI*2);
+  G.fillStyle='rgba(255,255,255,0.78)'; G.fill();
+
+  G.beginPath(); G.ellipse(-rx*0.10,-ry*0.12,rx*0.13,ry*0.10,-0.4,0,Math.PI*2);
+  G.fillStyle='rgba(255,255,255,0.97)'; G.fill();
+
+  G.restore();
+}
+
+// ─── Click splash ring ────────────────────────────────────────────────────────
+function drawSplashRing(d) {
+  const p = d.life / d.max;
+  G.save(); G.translate(d.x, d.y); G.globalAlpha = (1-p)*0.72;
+  G.beginPath(); G.arc(0, 0, d.r*(1+p*2.9), 0, Math.PI*2);
+  G.strokeStyle='rgba(160,225,255,0.85)'; G.lineWidth=0.9; G.stroke();
+  G.restore(); G.globalAlpha=1;
+}
+
+// ─── Falling petal ───────────────────────────────────────────────────────────
+function drawFallingPetal(p) {
+  G.save(); G.translate(p.x,p.y); G.rotate(p.rot); G.globalAlpha=p.al;
+  const len=p.sc*S, wid=len*0.36;
+  const gl=G.createLinearGradient(0,0,0,-len);
+  gl.addColorStop(0,'#3a0005'); gl.addColorStop(0.5,'#cc0028'); gl.addColorStop(1,'#ff5060');
+  petalShape(len,wid); G.fillStyle=gl; G.fill();
+  G.strokeStyle='rgba(12,0,0,0.50)'; G.lineWidth=0.8; G.stroke();
+  G.restore(); G.globalAlpha=1;
+}
+
+// ─── Pollen ───────────────────────────────────────────────────────────────────
+function drawPollen(p) {
+  G.save(); G.translate(p.x,p.y); G.globalAlpha=p.a*(1-p.life/p.maxLife);
+  const g=G.createRadialGradient(0,0,0,0,0,p.r*3.6);
+  g.addColorStop(0,'rgba(255,215,42,0.55)');
+  g.addColorStop(0.5,'rgba(240,175,0,0.18)');
+  g.addColorStop(1,'rgba(200,140,0,0)');
+  G.fillStyle=g; G.beginPath(); G.arc(0,0,p.r*3.6,0,Math.PI*2); G.fill();
+  G.fillStyle='rgba(255,228,58,0.93)'; G.beginPath(); G.arc(0,0,p.r,0,Math.PI*2); G.fill();
+  G.restore(); G.globalAlpha=1;
+}
+
+// ─── Vignette ─────────────────────────────────────────────────────────────────
+function drawVignette() {
+  const r1=Math.min(W,H)*0.36, r2=Math.min(W,H)*0.88;
+  const g=G.createRadialGradient(W/2,H/2,r1,W/2,H/2,r2);
+  g.addColorStop(0,'rgba(0,0,0,0)'); g.addColorStop(1,'rgba(0,0,0,0.70)');
+  G.fillStyle=g; G.fillRect(0,0,W,H);
+}
+
+// ─── Custom cursor ────────────────────────────────────────────────────────────
+function drawCursor() {
+  if (mx < 0 || mx > W || my < 0 || my > H) return;
+  G.save(); G.translate(mx, my);
+  const dx=mx-OX, dy=my-OY, dist=Math.sqrt(dx*dx+dy*dy);
+  const prx=Math.max(0,1-dist/(S*2.5));
+  if (prx > 0.04) {
+    const cg=G.createRadialGradient(0,0,0,0,0,30);
+    cg.addColorStop(0,`rgba(255,148,175,${0.14*prx})`);
+    cg.addColorStop(1,'rgba(255,100,128,0)');
+    G.fillStyle=cg; G.beginPath(); G.arc(0,0,30,0,Math.PI*2); G.fill();
+  }
+  G.strokeStyle='rgba(255,150,172,0.85)'; G.lineWidth=1.1; G.globalAlpha=0.62;
+  [[-9,0,-3,0],[3,0,9,0],[0,-9,0,-3],[0,3,0,9]].forEach(([x1,y1,x2,y2])=>{
+    G.beginPath(); G.moveTo(x1,y1); G.lineTo(x2,y2); G.stroke();
+  });
+  G.fillStyle='rgba(255,180,196,0.94)'; G.globalAlpha=0.94;
+  G.beginPath(); G.arc(0,0,1.8,0,Math.PI*2); G.fill();
+  G.restore(); G.globalAlpha=1;
+}
+
+// ═══════════════ ANIMATION LOOP ══════════════════════════════════════════════
+let lastTs = 0;
+
+function frame(ts) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((ts - lastTs) / 1000, 0.050);
+  lastTs = ts;
+  T += dt;
+  breathP = Math.sin(T * 0.38) * (0.015 + open * 0.016);
+
+  // ── Open target ──
+  const ddx = mx - OX, ddy = my - OY;
+  const dist = Math.sqrt(ddx*ddx + ddy*ddy);
+  const prox = Math.max(0, 1 - dist / (S * 2.35));
+  const isLong = longT > 0 && (Date.now() - longT) > 1250;
+
+  openT = isLong ? 1.0 : prox * 0.72;
+  open += (openT - open) * dt * 1.10;
+  open  = Math.max(0, Math.min(1, open));
+
+  // ── Light dir smoothly follows mouse ──
+  lightX += ((OX - mx) / S * 0.72 - lightX) * dt * 2.8;
+  lightY += ((OY - my) / S * 0.72 - lightY) * dt * 2.8;
+
+  // ─────────── RENDER ────────────────────────────────────────────────────────
+  drawBackground();
+  drawStem();
+  drawLeaf(OX - S*0.12, OY + S*0.55, 153, 0.42, 0.135);
+  drawLeaf(OX + S*0.08, OY + S*0.37,  28, 0.37, 0.112);
+  drawLeaf(OX - S*0.04, OY + S*0.20, 168, 0.27, 0.088);
+
+  // ── Petals: ring 0 first (outermost, painted behind) → ring 4 last ──
+  const mouseAng = Math.atan2(ddy, ddx);
+
+  RINGS.forEach((ring, ri) => {
+    const ringEff = Math.min(1, Math.max(0, open - ring.od) / Math.max(0.001, 1 - ring.od));
+
+    PETALS.filter(p => p.ri === ri).forEach(p => {
+      const sway = Math.sin(T * p.swFr * 0.88 + p.swPh) * p.swAm;
+
+      // Petals facing mouse direction open more
+      let angDiff = (p.ang - mouseAng) % (Math.PI*2);
+      if (angDiff >  Math.PI) angDiff -= Math.PI*2;
+      if (angDiff < -Math.PI) angDiff += Math.PI*2;
+      const eff = Math.min(1, ringEff + Math.max(0, Math.cos(angDiff)) * prox * 0.30);
+
+      // Petal base position (moves outward as petal opens)
+      const baseR = eff * ring.sf * S;
+      const bx = OX + Math.cos(p.ang) * baseR;
+      const by = OY + Math.sin(p.ang) * baseR;
+
+      // Size — foreshortening: shorter + wider when "laid flat"
+      const bs = 1 + breathP;
+      const pLen = ring.lf * S * bs * (1.0 - eff * 0.30);
+      const pWid = ring.wf * S * bs * (1.0 + eff * 0.24);
+
+      // Rotation: petal tip points away from center (p.ang is that direction)
+      // Local petal: tip at (0,-len), so we rotate by p.ang + PI/2
+      drawPetal(bx, by, p.ang + Math.PI/2, sway, pLen, pWid, ri);
+    });
+  });
+
+  // ── Rose center (dark, rich) ──
+  const cr  = S * 0.128 * (1 - open*0.30);
+  const cOY = OY + S * 0.098 * (1 - open*0.50);
+  [[cr,'#2e0000',1.0],[cr*0.76,'#580010',1.0],[cr*0.53,'#8b0020',0.90],[cr*0.32,'#ab1030',0.70]].forEach(([r,c,a])=>{
+    G.beginPath(); G.arc(OX,cOY,r,0,Math.PI*2); G.fillStyle=c; G.globalAlpha=a; G.fill();
+  });
+  // Center shimmer
+  G.beginPath(); G.ellipse(OX-cr*0.18, cOY-cr*0.20, cr*0.28, cr*0.22, -0.4, 0, Math.PI*2);
+  G.fillStyle='rgba(255,80,92,0.22)'; G.globalAlpha=1; G.fill();
+  G.globalAlpha=1;
+
+  // ── Static water drops (slide gently) ──
+  DROPS.forEach(d => {
+    const slide = Math.sin(T*d.ss + d.sp) * S*0.027;
+    const ax = OX + d.ox*S, ay = OY + d.oy*S + slide;
+    const sz = d.sz * S;
+    drawDrop(ax, ay, sz, sz*1.12, d.tilt + Math.sin(T*0.22+d.sp)*0.11);
+  });
+
+  // ── Splash drops ──
+  splash = splash.filter(d => d.life < d.max);
+  splash.forEach(d => {
+    d.x += d.vx; d.y += d.vy; d.vy += 0.22; d.life++;
+    drawSplashRing(d);
+    if (d.life > d.max*0.55) drawDrop(d.x, d.y, d.r*0.80, d.r, 0);
+  });
+
+  // ── Pollen ──
+  pollen.forEach(p => {
+    p.x += p.vx + Math.sin(T*p.fr + p.ph)*0.28;
+    p.y += p.vy;
+    p.life++;
+    if (p.life >= p.maxLife) Object.assign(p, newPollen());
+    drawPollen(p);
+  });
+
+  // ── Falling petals ──
+  if (Math.random() < 0.0020 + open*0.0055) spawnFallingPetal();
+  fell = fell.filter(p => p.y < H+70 && p.al > 0.01);
+  fell.forEach(p => {
+    p.x  += p.vx + Math.sin(T*p.sf + p.ph)*0.62;
+    p.y  += p.vy; p.rot += p.vr; p.al -= 0.0016;
+    drawFallingPetal(p);
+  });
+
+  drawVignette();
+  drawCursor();
+}
+
+requestAnimationFrame(frame);
+
+// ═══════════════ EVENTS ══════════════════════════════════════════════════════
+document.addEventListener('mousemove', e => { mx = e.clientX; my = e.clientY; });
+document.addEventListener('mouseleave', () => { mx = -9999; my = -9999; });
+
+function spawnSplash(ex, ey) {
+  const n = 22 + Math.floor(Math.random()*16);
+  for (let i=0; i<n; i++) {
+    const a = Math.random()*Math.PI*2, spd = 2.0 + Math.random()*4.8;
+    splash.push({
+      x: ex, y: ey,
+      vx: Math.cos(a)*spd, vy: Math.sin(a)*spd - 2.2,
+      r:  3.5 + Math.random()*6.0,
+      life: 0, max: 50 + Math.floor(Math.random()*34),
+    });
+  }
+}
+
+document.addEventListener('mousedown', e => { longT = Date.now(); spawnSplash(e.clientX, e.clientY); });
+document.addEventListener('mouseup',   () => { longT = 0; });
+
+document.addEventListener('touchmove', e => {
+  e.preventDefault();
+  mx = e.touches[0].clientX; my = e.touches[0].clientY;
+}, { passive: false });
+document.addEventListener('touchstart', e => {
+  mx = e.touches[0].clientX; my = e.touches[0].clientY;
+  longT = Date.now(); spawnSplash(e.touches[0].clientX, e.touches[0].clientY);
+});
+document.addEventListener('touchend', () => { longT = 0; });
+</script>
+</body>
+</html>
