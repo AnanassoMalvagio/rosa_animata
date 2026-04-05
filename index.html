@@ -13,7 +13,7 @@
     color:rgba(220,90,110,0.65); font:12px/1.75 Georgia,serif;
     text-align:center; pointer-events:none; max-width:92vw;
     text-shadow:0 0 10px rgba(200,50,80,0.55);
-    animation:fadeHint 1s 8s forwards;
+    animation:fadeHint 1s 9s forwards;
   }
   @keyframes fadeHint { to { opacity:0; } }
 </style>
@@ -29,8 +29,8 @@ const IS_TOUCH = navigator.maxTouchPoints > 0 || 'ontouchstart' in window;
 const DPR = Math.min(window.devicePixelRatio || 1, 2.5);
 
 document.getElementById('tip').innerHTML = IS_TOUCH
-  ? 'Porta il dito sulla rosa &nbsp;·&nbsp; Tocca per gocce &nbsp;·&nbsp; Tieni premuto per sbocciamento &nbsp;·&nbsp; Pizzica per zoom'
-  : 'Avvicina il mouse alla rosa &nbsp;·&nbsp; Click per gocce &nbsp;·&nbsp; Tieni premuto per sbocciamento';
+  ? 'Porta il dito · Tocca per gocce · Tieni premuto per sbocciamento · Pizzica per zoom · Doppio tap / swipe ←→ per cambio colore'
+  : 'Avvicina il mouse · Click per gocce · Tieni premuto per sbocciamento · Doppio click / rotella per cambio colore';
 
 // ═══════════ CANVAS ═══════════════════════════════════════════════════════════
 const C = document.getElementById('c');
@@ -56,33 +56,80 @@ window.addEventListener('resize', () => { resize(); initFog(); initPollen(); });
 window.addEventListener('orientationchange', () => setTimeout(() => { resize(); initFog(); initPollen(); }, 130));
 
 // ═══════════ VIEWPORT: ZOOM + PAN ════════════════════════════════════════════
-let zoom = 1.0;     // current zoom level
-let vpX  = 0.0;     // pan offset X  (CSS px)
-let vpY  = 0.0;     // pan offset Y  (CSS px)
-
-/** Convert screen (CSS px) → world coords */
-function s2w(sx, sy) { return [(sx - vpX) / zoom, (sy - vpY) / zoom]; }
-
-/** Set canvas transform for WORLD-space drawing (rose, petals, etc.) */
-function worldTx() { G.setTransform(zoom*DPR, 0, 0, zoom*DPR, vpX*DPR, vpY*DPR); }
-
-/** Set canvas transform for SCREEN-space drawing (fog, vignette, UI) */
+let zoom = 1.0, vpX = 0.0, vpY = 0.0;
+function s2w(sx, sy) { return [(sx-vpX)/zoom, (sy-vpY)/zoom]; }
+function worldTx()  { G.setTransform(zoom*DPR, 0, 0, zoom*DPR, vpX*DPR, vpY*DPR); }
 function screenTx() { G.setTransform(DPR, 0, 0, DPR, 0, 0); }
 
+// ═══════════ COLOR SYSTEM ════════════════════════════════════════════════════
+// Each palette: c[5] = gradient stops (veryDark→dark→mid→bright→lightTip),
+//               g[3] = ambient glow RGB,  vein = vein line color
+const PALETTES = [
+  { name:'Rosso',     c:['#2e0004','#780012','#c80024','#e83048','#ff7082'], g:[120,0,20],    vein:'#a80018' },
+  { name:'Rosa',      c:['#2e0020','#780055','#cc0090','#e030b8','#ff80e8'], g:[150,0,100],   vein:'#aa0070' },
+  { name:'Bianco',    c:['#1a1218','#705860','#c0a8b2','#e8d8dc','#fff0f4'], g:[155,130,140], vein:'#a09090' },
+  { name:'Giallo',    c:['#2a1400','#785200','#c89400','#e8bc00','#ffea60'], g:[158,110,0],   vein:'#b08800' },
+  { name:'Arancione', c:['#2e0600','#781c00','#c84800','#e87535','#ffaa65'], g:[160,55,0],    vein:'#b03800' },
+  { name:'Viola',     c:['#140020','#420070','#7200c0','#9830d8','#cc70ff'], g:[80,0,155],    vein:'#6000a8' },
+  { name:'Blu',       c:['#000820','#001c60','#003ca8','#1870d8','#68b0ff'], g:[0,48,155],    vein:'#0030a8' },
+];
+
+let colorIdx  = 0;    // current (target) palette index
+let colorFrom = 0;    // source palette for transition
+let colorT    = 1.0;  // 0=from, 1=current (fully transitioned)
+let glowRGB   = [...PALETTES[0].g];
+let currentVein = PALETTES[0].vein;
+
+// Brief color-name label shown after each change
+let clabel = {text:'', ft:0, alpha:0, active:false};
+
+// ── Color math helpers ────────────────────────────────────────────────────────
+function hex2rgb(h) {
+  h = h.replace('#','');
+  return [parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16), parseInt(h.slice(4,6),16)];
+}
+
+function lerpCol(c1, c2, t) {
+  const [r1,g1,b1] = hex2rgb(c1), [r2,g2,b2] = hex2rgb(c2);
+  return '#' + [r1+(r2-r1)*t, g1+(g2-g1)*t, b1+(b2-b1)*t]
+    .map(v => Math.max(0,Math.min(255,v+0.5)|0).toString(16).padStart(2,'0')).join('');
+}
+
+// Effective 5-ring palette, cached per frame
+let _pkey = '', _pcache = null;
+
+function getEffPalette() {
+  const key = `${colorFrom},${colorIdx},${colorT.toFixed(3)}`;
+  if (key === _pkey) return _pcache;
+  _pkey = key;
+  const fc = PALETTES[colorFrom].c, tc = PALETTES[colorIdx].c;
+  const base = fc.map((c,i) => lerpCol(c, tc[i], colorT));
+  _pcache = Array.from({length:5}, (_,ri) => {
+    if (ri === 0) return base;
+    const df = ri * 0.038;
+    return base.map((c,si) => si===0 ? lerpCol(c,'#000000',df) : si===1 ? lerpCol(c,'#000000',df*0.45) : c);
+  });
+  return _pcache;
+}
+
+function nextColor(dir) {
+  if (colorT < 0.80) return;   // don't chain while still transitioning
+  colorFrom = colorIdx;
+  colorIdx  = (colorIdx + dir + PALETTES.length) % PALETTES.length;
+  colorT    = 0.0;
+  _pkey     = '';
+  clabel    = {text: PALETTES[colorIdx].name, ft:0, alpha:0, active:true};
+}
+
 // ═══════════ STATE ════════════════════════════════════════════════════════════
-let mx = -9999, my = -9999;         // world-space interaction point
-let rawMx = -9999, rawMy = -9999;   // screen-space (cursor drawing only)
-let open   = 0.0;
-let openT  = 0.0;
-let breathP = 0.0;
-let T      = 0.0;
-let longT  = 0;
+let mx = -9999, my = -9999;
+let rawMx = -9999, rawMy = -9999;
+let open = 0.0, openT = 0.0, breathP = 0.0, T = 0.0, longT = 0;
 let lightX = 0, lightY = 0;
-
 let fog = [], pollen = [], fell = [], splash = [];
-let longRing = null;   // { x, y, prog } – visual feedback for long-press
+let longRing = null;
 
-// ═══════════ PETAL CONFIG ════════════════════════════════════════════════════
+// ═══════════ PETAL RING CONFIG ════════════════════════════════════════════════
 const RINGS = [
   {n:5,off:  0,lf:0.870,wf:0.308,od:0.00,sf:0.285},
   {n:5,off: 36,lf:0.720,wf:0.265,od:0.08,sf:0.215},
@@ -90,13 +137,7 @@ const RINGS = [
   {n:5,off:  0,lf:0.420,wf:0.160,od:0.24,sf:0.095},
   {n:5,off: 36,lf:0.278,wf:0.098,od:0.32,sf:0.038},
 ];
-const RCOLS = [
-  ['#2e0004','#780012','#c80024','#e83048','#ff7082'],
-  ['#280008','#700018','#bc002a','#dc2844','#f05878'],
-  ['#220010','#660020','#b00032','#cc2040','#e84868'],
-  ['#1c0015','#5c002a','#a0003a','#be2038','#d84060'],
-  ['#180018','#500032','#940042','#b01835','#cc3058'],
-];
+
 const PETALS = [];
 RINGS.forEach((ring, ri) => {
   for (let i = 0; i < ring.n; i++) {
@@ -140,7 +181,6 @@ function spawnFallingPetal() {
 }
 
 // ═══════════ DRAW HELPERS ════════════════════════════════════════════════════
-
 function petalShape(len, wid) {
   G.beginPath(); G.moveTo(0,0);
   G.bezierCurveTo(wid,-len*0.265,wid*0.48,-len*0.788,0,-len);
@@ -148,32 +188,33 @@ function petalShape(len, wid) {
   G.closePath();
 }
 
-// ── Screen-space: black clear ────────────────────────────────────────────────
 function drawBlack() {
   G.setTransform(1,0,0,1,0,0);
   G.fillStyle='#000'; G.fillRect(0,0,C.width,C.height);
 }
 
-// ── Screen-space: fog mist ───────────────────────────────────────────────────
 function drawFog() {
   screenTx();
+  const [gr,gg,gb] = glowRGB;
   fog.forEach(f => {
     f.x+=f.vx; f.y+=f.vy;
     if (f.y+f.r<0||f.x<-f.r||f.x>W+f.r) { f.x=Math.random()*W; f.y=H+f.r; f.vy=-0.032-Math.random()*0.10; }
     const g=G.createRadialGradient(f.x,f.y,0,f.x,f.y,f.r);
-    g.addColorStop(0,`rgba(52,14,22,${f.a})`); g.addColorStop(1,'rgba(0,0,0,0)');
+    g.addColorStop(0,`rgba(${gr*0.42|0},${gg*0.28|0},${gb*0.35|0},${f.a})`);
+    g.addColorStop(1,'rgba(0,0,0,0)');
     G.fillStyle=g; G.beginPath(); G.arc(f.x,f.y,f.r,0,Math.PI*2); G.fill();
   });
 }
 
-// ── World-space: ambient glow behind rose ────────────────────────────────────
 function drawAmbientGlow() {
+  const [gr,gg,gb] = glowRGB;
   const ag=G.createRadialGradient(OX,OY,0,OX,OY,S*2.1);
-  ag.addColorStop(0,'rgba(125,0,22,0.20)'); ag.addColorStop(0.42,'rgba(68,0,14,0.10)'); ag.addColorStop(1,'rgba(0,0,0,0)');
+  ag.addColorStop(0,   `rgba(${gr|0},${gg|0},${gb|0},0.20)`);
+  ag.addColorStop(0.42,`rgba(${gr*0.54|0},${gg*0.54|0},${gb*0.54|0},0.10)`);
+  ag.addColorStop(1,   'rgba(0,0,0,0)');
   G.fillStyle=ag; G.beginPath(); G.arc(OX,OY,S*2.1,0,Math.PI*2); G.fill();
 }
 
-// ── World-space: stem ────────────────────────────────────────────────────────
 function drawStem() {
   const sx=OX,sy=OY+S*0.14,bx=OX+S*0.12,by=OY+S*4.0;
   const c1x=bx+S*0.19,c1y=by-S*1.20,c2x=sx-S*0.09,c2y=sy+S*1.30;
@@ -191,7 +232,6 @@ function drawStem() {
   G.restore();
 }
 
-// ── World-space: leaf ────────────────────────────────────────────────────────
 function drawLeaf(lx,ly,angDeg,lenFac,widFac) {
   const a=angDeg*Math.PI/180,na=a+Math.PI/2;
   const ca=Math.cos(a),sa=Math.sin(a),cn=Math.cos(na),sn=Math.sin(na);
@@ -220,36 +260,48 @@ function drawLeaf(lx,ly,angDeg,lenFac,widFac) {
   G.restore();
 }
 
-// ── World-space: petal ────────────────────────────────────────────────────────
+// ── World-space: petal with dynamic color ────────────────────────────────────
 function drawPetal(cx,cy,baseAngle,sway,len,wid,ri) {
   G.save(); G.translate(cx,cy); G.rotate(baseAngle+sway);
-  const cols=RCOLS[ri];
+  const cols = getEffPalette()[ri];
+
+  // Linear gradient: dark base → light tip
   const gl=G.createLinearGradient(0,0,0,-len);
-  gl.addColorStop(0.00,cols[0]); gl.addColorStop(0.27,cols[1]); gl.addColorStop(0.57,cols[2]); gl.addColorStop(0.82,cols[3]); gl.addColorStop(1.00,cols[4]);
+  gl.addColorStop(0.00,cols[0]); gl.addColorStop(0.27,cols[1]);
+  gl.addColorStop(0.57,cols[2]); gl.addColorStop(0.82,cols[3]); gl.addColorStop(1.00,cols[4]);
   petalShape(len,wid); G.fillStyle=gl; G.fill();
+
+  // Base shadow
   const bs2=G.createLinearGradient(0,0,0,-len*0.40);
   bs2.addColorStop(0,'rgba(0,0,0,0.40)'); bs2.addColorStop(1,'rgba(0,0,0,0)');
   petalShape(len,wid); G.fillStyle=bs2; G.fill();
+
+  // Velvety sheen (light-dir radial)
   const hx=lightX*wid*0.40,hy=lightY*len*0.38-len*0.44;
   const gv=G.createRadialGradient(hx,hy,0,hx,hy,len*0.75);
-  gv.addColorStop(0,'rgba(255,180,155,0.16)'); gv.addColorStop(0.45,'rgba(200,45,55,0.05)'); gv.addColorStop(1,'rgba(0,0,0,0)');
+  gv.addColorStop(0,'rgba(255,240,240,0.15)'); gv.addColorStop(0.45,'rgba(180,80,80,0.04)'); gv.addColorStop(1,'rgba(0,0,0,0)');
   petalShape(len,wid); G.fillStyle=gv; G.fill();
-  petalShape(len,wid); G.strokeStyle='rgba(10,0,0,0.72)'; G.lineWidth=2.2; G.stroke();
+
+  // Edge darkening
+  petalShape(len,wid); G.strokeStyle='rgba(0,0,0,0.70)'; G.lineWidth=2.2; G.stroke();
+
+  // Specular highlight
   const sx2=hx+wid*0.07,sy2=hy-len*0.05;
   const gs=G.createRadialGradient(sx2,sy2,0,sx2,sy2,len*0.32);
-  gs.addColorStop(0,'rgba(255,238,225,0.19)'); gs.addColorStop(0.45,'rgba(255,185,175,0.07)'); gs.addColorStop(1,'rgba(0,0,0,0)');
+  gs.addColorStop(0,'rgba(255,255,255,0.18)'); gs.addColorStop(0.45,'rgba(255,240,240,0.06)'); gs.addColorStop(1,'rgba(0,0,0,0)');
   petalShape(len,wid); G.fillStyle=gs; G.fill();
+
+  // Veins (use current vein color)
   G.globalAlpha=0.22; G.lineCap='round';
   G.beginPath(); G.moveTo(0,-len*0.02); G.lineTo(0,-len*0.88);
-  G.strokeStyle='#cc0030'; G.lineWidth=0.65; G.stroke();
+  G.strokeStyle=currentVein; G.lineWidth=0.65; G.stroke();
   [[0.28,42,0.10],[0.48,48,0.11],[0.66,54,0.09],[0.82,60,0.07]].forEach(([f,a,vl])=>{
     const vy2=-len*f,va=a*Math.PI/180;
-    for (const sg of[-1,1]) { G.beginPath(); G.moveTo(0,vy2); G.lineTo(sg*Math.cos(va)*wid*vl,vy2+Math.sin(va)*wid*vl); G.strokeStyle='#bb0028'; G.lineWidth=0.32; G.stroke(); }
+    for (const sg of[-1,1]) { G.beginPath(); G.moveTo(0,vy2); G.lineTo(sg*Math.cos(va)*wid*vl,vy2+Math.sin(va)*wid*vl); G.strokeStyle=currentVein; G.lineWidth=0.32; G.stroke(); }
   });
   G.restore();
 }
 
-// ── World-space: water drop ──────────────────────────────────────────────────
 function drawDrop(x,y,rx,ry,tilt) {
   G.save(); G.translate(x,y); if(tilt) G.rotate(tilt);
   G.beginPath(); G.ellipse(rx*0.14,ry*0.20,rx*0.86,ry*0.65,0,0,Math.PI*2); G.fillStyle='rgba(0,14,32,0.17)'; G.fill();
@@ -260,7 +312,6 @@ function drawDrop(x,y,rx,ry,tilt) {
   G.restore();
 }
 
-// ── World-space: splash ring ─────────────────────────────────────────────────
 function drawSplashRing(d) {
   const p=d.life/d.max;
   G.save(); G.translate(d.x,d.y); G.globalAlpha=(1-p)*0.72;
@@ -269,18 +320,18 @@ function drawSplashRing(d) {
   G.restore(); G.globalAlpha=1;
 }
 
-// ── World-space: falling petal ───────────────────────────────────────────────
+// ── Falling petal: uses current palette ──────────────────────────────────────
 function drawFallingPetal(p) {
   G.save(); G.translate(p.x,p.y); G.rotate(p.rot); G.globalAlpha=p.al;
-  const len=p.sc*S,wid=len*0.36;
+  const len=p.sc*S, wid=len*0.36;
+  const cols = getEffPalette()[0];
   const gl=G.createLinearGradient(0,0,0,-len);
-  gl.addColorStop(0,'#3a0005'); gl.addColorStop(0.5,'#cc0028'); gl.addColorStop(1,'#ff5060');
+  gl.addColorStop(0,cols[0]); gl.addColorStop(0.5,cols[2]); gl.addColorStop(1,cols[4]);
   petalShape(len,wid); G.fillStyle=gl; G.fill();
-  G.strokeStyle='rgba(12,0,0,0.50)'; G.lineWidth=0.8; G.stroke();
+  G.strokeStyle='rgba(0,0,0,0.45)'; G.lineWidth=0.8; G.stroke();
   G.restore(); G.globalAlpha=1;
 }
 
-// ── World-space: pollen ──────────────────────────────────────────────────────
 function drawPollen(p) {
   G.save(); G.translate(p.x,p.y); G.globalAlpha=p.a*(1-p.life/p.maxLife);
   const g=G.createRadialGradient(0,0,0,0,0,p.r*3.6);
@@ -290,7 +341,6 @@ function drawPollen(p) {
   G.restore(); G.globalAlpha=1;
 }
 
-// ── Screen-space: vignette ───────────────────────────────────────────────────
 function drawVignette() {
   screenTx();
   const r1=Math.min(W,H)*0.36,r2=Math.min(W,H)*0.88;
@@ -299,7 +349,6 @@ function drawVignette() {
   G.fillStyle=g; G.fillRect(0,0,W,H);
 }
 
-// ── Screen-space: mouse cursor (desktop only) ────────────────────────────────
 function drawCursor() {
   if (IS_TOUCH||rawMx<0||rawMx>W) return;
   screenTx();
@@ -319,33 +368,50 @@ function drawCursor() {
   G.restore(); G.globalAlpha=1;
 }
 
-// ── Screen-space: long-press bloom indicator (touch only) ────────────────────
 function drawLongPressRing() {
   if (!longRing||!IS_TOUCH) return;
-  screenTx();
-  G.save(); G.translate(longRing.x,longRing.y);
+  screenTx(); G.save(); G.translate(longRing.x,longRing.y);
   const p=longRing.prog, r=26+p*14;
-  // Background circle (dim)
   G.beginPath(); G.arc(0,0,r,0,Math.PI*2);
   G.strokeStyle=`rgba(200,80,100,${0.15+p*0.10})`; G.lineWidth=1.5; G.stroke();
-  // Progress arc
   G.beginPath(); G.arc(0,0,r,-Math.PI/2,-Math.PI/2+p*Math.PI*2);
   G.strokeStyle=`rgba(255,160,180,${0.55+p*0.40})`; G.lineWidth=2.8; G.lineCap='round'; G.stroke();
-  // Center dot
   G.beginPath(); G.arc(0,0,4,0,Math.PI*2);
   G.fillStyle=`rgba(255,140,165,${0.45+p*0.50})`; G.fill();
   G.restore(); G.globalAlpha=1;
 }
 
-// ── Screen-space: zoom level badge ───────────────────────────────────────────
 function drawZoomBadge() {
   if (Math.abs(zoom-1.0)<0.06) return;
-  screenTx();
-  G.save();
+  screenTx(); G.save();
   G.fillStyle='rgba(0,0,0,0.52)'; G.beginPath(); G.rect(W-56,9,46,22); G.fill();
   G.fillStyle='rgba(220,100,120,0.90)'; G.font='bold 11px sans-serif';
   G.textAlign='center'; G.textBaseline='middle'; G.fillText(`${zoom.toFixed(1)}×`,W-33,20);
   G.restore();
+}
+
+// ── Color name label ──────────────────────────────────────────────────────────
+function drawColorLabel() {
+  if (!clabel.active) return;
+  screenTx(); G.save();
+  G.globalAlpha = clabel.alpha;
+  const cy2 = H/2 - S*1.42;
+  const [gr,gg,gb] = glowRGB;
+  // Soft glow behind text
+  const grd=G.createRadialGradient(W/2,cy2,0,W/2,cy2,70);
+  grd.addColorStop(0,`rgba(${gr|0},${gg|0},${gb|0},0.30)`);
+  grd.addColorStop(1,'rgba(0,0,0,0)');
+  G.fillStyle=grd; G.beginPath(); G.arc(W/2,cy2,70,0,Math.PI*2); G.fill();
+  // Text
+  const sz = IS_TOUCH ? 20 : 17;
+  G.font=`italic ${sz}px Georgia,serif`;
+  G.textAlign='center'; G.textBaseline='middle';
+  // Subtle shadow
+  G.fillStyle='rgba(0,0,0,0.55)';
+  G.fillText(`✿  ${clabel.text}  ✿`, W/2+1, cy2+1);
+  G.fillStyle='rgba(255,255,255,0.95)';
+  G.fillText(`✿  ${clabel.text}  ✿`, W/2, cy2);
+  G.restore(); G.globalAlpha=1;
 }
 
 // ═══════════ ANIMATION LOOP ══════════════════════════════════════════════════
@@ -357,7 +423,26 @@ function frame(ts) {
   lastTs=ts; T+=dt;
   breathP=Math.sin(T*0.38)*(0.015+open*0.016);
 
-  // Open target (driven by proximity + long-press)
+  // ── Update color transition ──
+  if (colorT < 1.0) {
+    colorT = Math.min(1.0, colorT + dt * 0.72);  // ~1.4s full transition
+    _pkey = '';  // invalidate palette cache each frame during transition
+  }
+  // Interpolate glow and vein colors
+  const fg2=PALETTES[colorFrom].g, tg2=PALETTES[colorIdx].g;
+  glowRGB = fg2.map((v,i) => v + (tg2[i]-v)*colorT);
+  currentVein = lerpCol(PALETTES[colorFrom].vein, PALETTES[colorIdx].vein, colorT);
+
+  // ── Update color label ──
+  if (clabel.active) {
+    clabel.ft += dt;
+    const fi = Math.min(1, clabel.ft/0.30);          // 0.3s fade in
+    const fo = Math.max(0, 1-(clabel.ft-1.6)/0.75);  // 0.75s fade out after 1.6s
+    clabel.alpha = fi * fo;
+    if (clabel.ft > 2.35) clabel.active = false;
+  }
+
+  // ── Open target ──
   const ddx=mx-OX,ddy=my-OY;
   const dist=Math.hypot(ddx,ddy);
   const prox=Math.max(0,1-dist/(S*2.35));
@@ -366,24 +451,17 @@ function frame(ts) {
   open+=(openT-open)*dt*1.10;
   open=Math.max(0,Math.min(1,open));
 
-  // Light tracks interaction point
   lightX+=((OX-mx)/S*0.72-lightX)*dt*2.8;
   lightY+=((OY-my)/S*0.72-lightY)*dt*2.8;
 
-  // Long-press ring update
   if (longT>0&&IS_TOUCH) {
     longRing={x:rawMx,y:rawMy,prog:Math.min(1,(Date.now()-longT)/1250)};
   } else { longRing=null; }
 
-  // ── 1. Screen: black ──
+  // ── Render ──
   drawBlack();
-
-  // ── 2. Screen: fog (doesn't zoom with rose) ──
   drawFog();
-
-  // ── 3. World: rose ──
   worldTx();
-
   drawAmbientGlow();
   drawStem();
   drawLeaf(OX-S*0.12,OY+S*0.55,153,0.42,0.135);
@@ -405,13 +483,16 @@ function frame(ts) {
     });
   });
 
-  // Rose center
-  const cr=S*0.128*(1-open*0.30),cOY=OY+S*0.098*(1-open*0.50);
-  [[cr,'#2e0000',1.0],[cr*0.76,'#580010',1.0],[cr*0.53,'#8b0020',0.90],[cr*0.32,'#ab1030',0.70]].forEach(([r,c,a])=>{
-    G.beginPath(); G.arc(OX,cOY,r,0,Math.PI*2); G.fillStyle=c; G.globalAlpha=a; G.fill();
+  // Rose center – use palette's darkest colors
+  const palCtr = getEffPalette()[4];
+  const cr=S*0.128*(1-open*0.30),cOY2=OY+S*0.098*(1-open*0.50);
+  [[cr,palCtr[0],1.0],[cr*0.76,palCtr[1],1.0],[cr*0.53,palCtr[2],0.90],[cr*0.32,palCtr[3],0.70]].forEach(([r,c,a])=>{
+    G.beginPath(); G.arc(OX,cOY2,r,0,Math.PI*2); G.fillStyle=c; G.globalAlpha=a; G.fill();
   });
-  G.beginPath(); G.ellipse(OX-cr*0.18,cOY-cr*0.20,cr*0.28,cr*0.22,-0.4,0,Math.PI*2);
-  G.fillStyle='rgba(255,80,92,0.22)'; G.globalAlpha=1; G.fill(); G.globalAlpha=1;
+  // Center shimmer using palette bright color
+  const [sr,sg2,sb] = hex2rgb(palCtr[3]);
+  G.beginPath(); G.ellipse(OX-cr*0.18,cOY2-cr*0.20,cr*0.28,cr*0.22,-0.4,0,Math.PI*2);
+  G.fillStyle=`rgba(${sr},${sg2},${sb},0.22)`; G.globalAlpha=1; G.fill(); G.globalAlpha=1;
 
   DROPS.forEach(d=>{
     const slide=Math.sin(T*d.ss+d.sp)*S*0.027;
@@ -426,16 +507,16 @@ function frame(ts) {
   fell=fell.filter(p=>p.y<H+70&&p.al>0.01);
   fell.forEach(p=>{ p.x+=p.vx+Math.sin(T*p.sf+p.ph)*0.62; p.y+=p.vy; p.rot+=p.vr; p.al-=0.0016; drawFallingPetal(p); });
 
-  // ── 4. Screen overlays ──
   drawVignette();
   drawLongPressRing();
+  drawColorLabel();
   drawZoomBadge();
   drawCursor();
 }
 
 requestAnimationFrame(frame);
 
-// ═══════════ POINTER EVENTS (mouse + touch unified) ══════════════════════════
+// ═══════════ POINTER EVENTS ═══════════════════════════════════════════════════
 function spawnSplash(wx,wy) {
   const n=22+Math.floor(Math.random()*16);
   for(let i=0;i<n;i++){
@@ -444,9 +525,10 @@ function spawnSplash(wx,wy) {
   }
 }
 
-const ptrs = new Map();          // active pointers id→{x,y}
-let pinchRef = null;             // {dist} — reference distance for incremental pinch
-let tapStart = 0, tapSX = 0, tapSY = 0, tapMoved = false;
+const ptrs = new Map();
+let pinchRef = null;
+let tapStart=0, tapSX=0, tapSY=0, tapMoved=false;
+let lastTapEnd = 0;   // timestamp of last valid single-tap (for double-tap detection)
 
 function doPinch() {
   const pts=[...ptrs.values()];
@@ -456,7 +538,6 @@ function doPinch() {
   const cx=(pts[0].x+pts[1].x)/2,cy=(pts[0].y+pts[1].y)/2;
   if(pinchRef&&dist>0){
     const nz=Math.max(0.40,Math.min(4.0,zoom*dist/pinchRef.dist));
-    // Keep world point under pinch center fixed
     const wcx=(cx-vpX)/zoom,wcy=(cy-vpY)/zoom;
     zoom=nz; vpX=cx-wcx*zoom; vpY=cy-wcy*zoom;
   }
@@ -469,22 +550,17 @@ C.addEventListener('pointerdown',e=>{
   ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY});
 
   if(e.pointerType==='mouse'){
-    // Mouse: immediate splash + long-press tracking
     longT=Date.now(); rawMx=e.clientX; rawMy=e.clientY;
     [mx,my]=s2w(e.clientX,e.clientY);
     spawnSplash(mx,my);
     return;
   }
-
-  // Touch
   if(ptrs.size===1){
     tapStart=Date.now(); tapSX=e.clientX; tapSY=e.clientY; tapMoved=false;
     longT=Date.now(); rawMx=e.clientX; rawMy=e.clientY;
     [mx,my]=s2w(e.clientX,e.clientY);
   } else if(ptrs.size===2){
-    // Second finger → start pinch, cancel long-press/tap
-    longT=0; tapMoved=true;
-    mx=-9999; my=-9999;
+    longT=0; tapMoved=true; mx=-9999; my=-9999;
     pinchRef=null; doPinch();
   }
 },{passive:false});
@@ -493,21 +569,13 @@ C.addEventListener('pointermove',e=>{
   e.preventDefault();
   if(!ptrs.has(e.pointerId)) return;
   ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY});
-
   if(e.pointerType==='mouse'){
-    rawMx=e.clientX; rawMy=e.clientY;
-    [mx,my]=s2w(e.clientX,e.clientY);
-    return;
+    rawMx=e.clientX; rawMy=e.clientY; [mx,my]=s2w(e.clientX,e.clientY); return;
   }
-
   if(ptrs.size===1){
-    rawMx=e.clientX; rawMy=e.clientY;
-    [mx,my]=s2w(e.clientX,e.clientY);
+    rawMx=e.clientX; rawMy=e.clientY; [mx,my]=s2w(e.clientX,e.clientY);
     if(Math.hypot(e.clientX-tapSX,e.clientY-tapSY)>14) tapMoved=true;
-  } else {
-    doPinch();
-    mx=-9999; my=-9999;
-  }
+  } else { doPinch(); mx=-9999; my=-9999; }
 },{passive:false});
 
 C.addEventListener('pointerup',e=>{
@@ -517,16 +585,34 @@ C.addEventListener('pointerup',e=>{
     longT=0; ptrs.delete(e.pointerId); return;
   }
 
-  // Touch: check for quick tap → spawn splash
   if(ptrs.size===1){
-    const dur=Date.now()-tapStart;
-    if(dur<450&&!tapMoved){
-      spawnSplash(...s2w(e.clientX,e.clientY));
+    const dur = Date.now()-tapStart;
+    const [wx,wy] = s2w(e.clientX,e.clientY);
+    const nearRose = Math.hypot(wx-OX,wy-OY) < S*2.4;
+
+    if(dur<480&&!tapMoved){
+      // Quick tap: check for double-tap (< 350ms from last tap)
+      const now = Date.now();
+      if(now-lastTapEnd<350&&nearRose){
+        nextColor(1);        // double tap → next color
+        lastTapEnd = 0;
+      } else {
+        spawnSplash(wx,wy); // single tap → splash
+        lastTapEnd = now;
+      }
+    } else if(!longT||dur<1200){
+      // Swipe detection: horizontal swipe on/near rose
+      const sdx=e.clientX-tapSX, sdy=e.clientY-tapSY;
+      const [swx,swy]=s2w(tapSX,tapSY);
+      const startNear = Math.hypot(swx-OX,swy-OY)<S*2.5;
+      if(Math.abs(sdx)>45&&Math.abs(sdx)>Math.abs(sdy)*1.5&&dur<700&&startNear){
+        nextColor(sdx>0?1:-1);  // swipe right=next, left=prev
+      }
     }
   }
   ptrs.delete(e.pointerId);
   if(ptrs.size===0){ longT=0; mx=-9999; my=-9999; rawMx=-9999; rawMy=-9999; }
-  if(ptrs.size<2)  { pinchRef=null; }
+  if(ptrs.size<2)   pinchRef=null;
 },{passive:false});
 
 C.addEventListener('pointercancel',e=>{
@@ -535,10 +621,23 @@ C.addEventListener('pointercancel',e=>{
   if(ptrs.size<2)   pinchRef=null;
 },{passive:false});
 
-// Desktop: reset when mouse exits canvas
 C.addEventListener('mouseleave',()=>{
   if(ptrs.size===0){ mx=-9999; my=-9999; rawMx=-9999; rawMy=-9999; }
 });
+
+// ── Double-click (PC) ─────────────────────────────────────────────────────────
+C.addEventListener('dblclick', e=>{
+  e.preventDefault();
+  const [wx,wy]=s2w(e.clientX,e.clientY);
+  if(Math.hypot(wx-OX,wy-OY)<S*2.5) nextColor(1);
+});
+
+// ── Mouse wheel (PC) ─────────────────────────────────────────────────────────
+C.addEventListener('wheel', e=>{
+  e.preventDefault();
+  const [wx,wy]=s2w(e.clientX,e.clientY);
+  if(Math.hypot(wx-OX,wy-OY)<S*2.2) nextColor(e.deltaY>0?1:-1);
+},{passive:false});
 </script>
 </body>
 </html>
